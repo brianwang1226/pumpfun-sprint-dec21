@@ -4,7 +4,7 @@
 ![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-21-e01d521a/brianwang1226/pumpfun-sprint-dec21/rank.svg)
 ![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-21-e01d521a/brianwang1226/pumpfun-sprint-dec21/reward.svg)
 
-Competition: https://make.fun/c/u-bryanphan-pump-fun-6h-paper-sprint-dec-21-e01d521a
+Competition: https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-21-e01d521a
 
 ## What it does
 
