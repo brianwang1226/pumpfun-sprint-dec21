@@ -328,6 +328,7 @@ function handleBatch(batch: any): unknown[] {
       curve.price = spotPrice(event.virtual_quote_reserves, event.virtual_token_reserves);
       curve.realSol = Number(BigInt(event.real_quote_reserves)) / LAMPORTS;
       if (curve.firstPrice === 0) curve.firstPrice = curve.price;
+
       const sol = Number(BigInt(event.quote_amount ?? event.sol_amount)) / LAMPORTS;
       curve.ticks.push({
         slot: event.slot ?? slot,
@@ -365,8 +366,3 @@ for await (const line of lines) {
     );
   }
 }
-
-
-
-
-
