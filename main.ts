@@ -1,22 +1,22 @@
-// Pump.fun 6H paper sprint bot (Dec 21).
+// Pump.fun 6H paper sprint bot (Dec 21), revised build.
 //
-// Most fresh bonding curves fade within minutes. The ones that pay
-// usually ignite first: many distinct wallets buying in a short burst,
-// sellers still a minority, price already lifting but not yet extended
-// far from where the curve started. This bot waits for that ignition,
+// Fresh bonding curves usually fade fast. The ones that pay tend to
+// ignite first: many distinct wallets buying inside a short burst,
+// sellers still a minority, price already lifting but not extended
+// far past where the curve began. This bot waits for that ignition,
 // buys a modest slice capped by the 1%-of-real-reserve order rule,
 // adds a little only into strength, and exits mechanically on
 // take-profit, trailing give-back, hard stop, or time stop. One shot
 // per coin and at most five live positions keep any single rug small
 // against the 10 SOL paper bankroll, while breadth across many coins
-// satisfies the 20-coin round-trip guardrail. Late in the window, if
-// closed trips are short of the guardrail, the gate loosens a step.
+// clears the 20-coin round-trip guardrail. Late in the window, if
+// closed trips are short of the guardrail, the entry gate loosens.
 
 import { createInterface } from 'node:readline';
 
 const LAMPORTS = 1_000_000_000;
 
-// ---- entry gate -----------------------------------------------------------
+// Entry gate: what an ignition burst has to look like.
 const TARGET_STAKE_SOL = 0.35;
 const MIN_STAKE_SOL = 0.03;
 const MAX_LIVE = 5;
@@ -29,7 +29,7 @@ const MAX_EXTENSION = 1.9;
 const MIN_REAL_SOL = 3;
 const MAX_REAL_SOL = 65;
 
-// ---- exit rules -----------------------------------------------------------
+// Exit rules, applied mechanically every batch.
 const TAKE_PROFIT = 0.18;
 const TRAIL_ARM = 0.08;
 const TRAIL_GIVEBACK = 0.05;
@@ -37,7 +37,7 @@ const STOP_LOSS = -0.08;
 const TIME_STOP_SLOTS = 360;
 const HARD_TIME_MULTIPLE = 12;
 
-// ---- pyramid add ----------------------------------------------------------
+// Pyramid add: top a working position up toward a cost cap.
 const ADD_TOTAL_CAP_SOL = 0.3;
 const ADD_GAP_SLOTS = 120;
 const ADD_MIN_RATIO = 0.04;
@@ -143,8 +143,8 @@ function burstStats(curve: Curve): BurstStats {
   };
 }
 
-// Late in the six hours, if closed trips are short of the guardrail,
-// loosen the gate a step at a time; early on, stay picky.
+// Early on, stay picky. Late in the six hours, if closed trips are
+// short of the guardrail, loosen the gate a step at a time.
 function activeGate(slot: number): { buyers: number; inflow: number; sellShare: number } {
   const elapsed = firstSeenSlot >= 0 ? slot - firstSeenSlot : 0;
   const fraction = elapsed / EXPECTED_WINDOW_SLOTS;
@@ -253,6 +253,7 @@ function handleBatch(batch: any): unknown[] {
   if (firstSeenSlot < 0) firstSeenSlot = slot;
   const orders: unknown[] = [];
 
+  // Our own fills first: buys open or top up a position, sells close it.
   for (const fill of batch.fills ?? []) {
     if (pendingBuys.delete(fill.client_id) && fill.status === 'filled') {
       const existing = positions.get(fill.mint);
@@ -278,6 +279,7 @@ function handleBatch(batch: any): unknown[] {
     }
   }
 
+  // The account snapshot is the source of truth for cash and holdings.
   if (batch.account) {
     cashSol = Number(BigInt(batch.account.cash_lamports)) / LAMPORTS;
     const seen = new Set<string>();
@@ -344,6 +346,7 @@ function handleBatch(batch: any): unknown[] {
     }
   }
 
+  // Exits before entries, newest touched curves first.
   for (const mint of [...positions.keys()]) maybeManage(mint, slot, orders);
   for (let i = touched.length - 1; i >= 0; i--) {
     if (orders.length >= 12) break;
@@ -362,3 +365,8 @@ for await (const line of lines) {
     );
   }
 }
+
+
+
+
+
