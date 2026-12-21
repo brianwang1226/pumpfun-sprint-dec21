@@ -1,368 +1,509 @@
-// Pump.fun 6H paper sprint bot (Dec 21), revised build.
-//
-// Fresh bonding curves usually fade fast. The ones that pay tend to
-// ignite first: many distinct wallets buying inside a short burst,
-// sellers still a minority, price already lifting but not extended
-// far past where the curve began. This bot waits for that ignition,
-// buys a modest slice capped by the 1%-of-real-reserve order rule,
-// adds a little only into strength, and exits mechanically on
-// take-profit, trailing give-back, hard stop, or time stop. One shot
-// per coin and at most five live positions keep any single rug small
-// against the 10 SOL paper bankroll, while breadth across many coins
-// clears the 20-coin round-trip guardrail. Late in the window, if
-// closed trips are short of the guardrail, the entry gate loosens.
+// Ember-chaser for the Dec 21 pump.fun paper sprint.
+// Idea in one breath: a coin that suddenly gathers many fresh buyers,
+// real SOL inflow, and a rising curve price inside a short slot window
+// has ignition; ride that burst briefly, then leave by fixed rules.
+// Paper account only; the wire is newline JSON on stdin/stdout.
+// Deterministic: no clock, no environment, no randomness anywhere.
 
-import { createInterface } from 'node:readline';
+type JsonRow = Record<string, any>;
+type WireOrder = {
+  side: string;
+  client_id: string;
+  mint: string;
+  quote_lamports?: string;
+  token_amount?: string;
+  max_slippage_bps: number;
+};
 
 const LAMPORTS = 1_000_000_000;
-
-// Entry gate: what an ignition burst has to look like.
-const TARGET_STAKE_SOL = 0.35;
-const MIN_STAKE_SOL = 0.03;
-const MAX_LIVE = 5;
-const BURST_SLOTS = 90;
-const MIN_DISTINCT_BUYERS = 8;
-const MIN_BUY_INFLOW_SOL = 2.2;
+const BURST_SPAN = 90;
+const NEED_BUYERS = 8;
+const NEED_INFLOW_SOL = 2.2;
 const MAX_SELL_SHARE = 0.3;
-const MIN_WINDOW_RISE = 0.08;
+const NEED_RISE = 0.08;
 const MAX_EXTENSION = 1.9;
-const MIN_REAL_SOL = 3;
-const MAX_REAL_SOL = 65;
-
-// Exit rules, applied mechanically every batch.
+const RESERVE_FLOOR_SOL = 3;
+const RESERVE_CEIL_SOL = 65;
+const STAKE_SOL = 0.35;
+const RESERVE_SHARE_CAP = 0.01;
+const PYRAMID_COST_CEIL_SOL = 0.3;
 const TAKE_PROFIT = 0.18;
 const TRAIL_ARM = 0.08;
 const TRAIL_GIVEBACK = 0.05;
-const STOP_LOSS = -0.08;
+const HARD_STOP = -0.08;
 const TIME_STOP_SLOTS = 360;
-const HARD_TIME_MULTIPLE = 12;
+const HARD_HOLD_CEIL_SLOTS = 900;
+const SLOT_LIMIT_POSITIONS = 5;
+const MAKER_COOL_SLOTS = 600;
+const LATE_AFTER_SLOTS = 42000;
+const BUY_SLIP_BPS = 1500;
+const SELL_SLIP_BPS = 2500;
 
-// Pyramid add: top a working position up toward a cost cap.
-const ADD_TOTAL_CAP_SOL = 0.3;
-const ADD_GAP_SLOTS = 120;
-const ADD_MIN_RATIO = 0.04;
-
-const BUY_SLIPPAGE_BPS = 1200;
-const SELL_SLIPPAGE_BPS = 2000;
-const EXPECTED_WINDOW_SLOTS = 100_000;
-
-interface Tick {
-  slot: number;
-  isBuy: boolean;
-  sol: number;
-  user: string;
-  price: number;
+interface TapePrint {
+  at: number;
+  who: string;
+  boughtSol: number;
+  soldSol: number;
+  pxAfter: number;
 }
 
-interface Curve {
+interface CoinLedger {
   mint: string;
-  creator: string;
-  firstPrice: number;
-  price: number;
+  maker: string;
+  bornSlot: number;
+  openingPx: number;
+  lastPx: number;
   realSol: number;
   complete: boolean;
-  ticks: Tick[];
-  creatorSoldSlot: number;
-}
-
-interface Position {
-  tokens: bigint;
-  costSol: number;
-  enteredSlot: number;
+  tape: TapePrint[];
+  makerSoldAt: number;
+  attempted: boolean;
+  enteredAt: number;
   peakRatio: number;
-  lastAddSlot: number;
+  pyramidDone: boolean;
+  exitSent: boolean;
+  signalAt: number;
 }
 
-const curves = new Map<string, Curve>();
-const positions = new Map<string, Position>();
-const attempted = new Set<string>();
-const pendingBuys = new Map<string, string>();
-const pendingSells = new Map<string, string>();
-let cashSol = 10;
-let firstSeenSlot = -1;
-let orderSeq = 0;
-let closedTrips = 0;
-
-function spotPrice(virtualSol: string, virtualTokens: string): number {
-  const sol = Number(BigInt(virtualSol)) / LAMPORTS;
-  const tokens = Number(BigInt(virtualTokens));
-  return tokens > 0 ? sol / tokens : 0;
+interface HeldBag {
+  tokens: bigint;
+  costLamports: bigint;
 }
 
-function curveFor(mint: string): Curve {
-  let curve = curves.get(mint);
-  if (!curve) {
-    curve = {
+const ledgers = new Map<string, CoinLedger>();
+const heldBags = new Map<string, HeldBag>();
+const inFlight = new Map<string, WireOrder>();
+let cashLamports = 0n;
+let orderSerial = 0;
+let firstSlotSeen = -1;
+let maxOrdersPerBatch = 16;
+let maxOpenPositions = SLOT_LIMIT_POSITIONS;
+
+function asBig(value: unknown): bigint {
+  try {
+    return BigInt(String(value ?? '0'));
+  } catch {
+    return 0n;
+  }
+}
+
+function curvePx(virtualQuote: unknown, virtualTokens: unknown): number {
+  const quote = Number(asBig(virtualQuote));
+  const tokens = Number(asBig(virtualTokens));
+  if (!(quote > 0) || !(tokens > 0)) return 0;
+  return quote / tokens;
+}
+
+function ledgerFor(mint: string, slot: number): CoinLedger {
+  let row = ledgers.get(mint);
+  if (!row) {
+    row = {
       mint,
-      creator: '',
-      firstPrice: 0,
-      price: 0,
+      maker: '',
+      bornSlot: slot,
+      openingPx: 0,
+      lastPx: 0,
       realSol: 0,
       complete: false,
-      ticks: [],
-      creatorSoldSlot: -1,
+      tape: [],
+      makerSoldAt: -1_000_000,
+      attempted: false,
+      enteredAt: -1,
+      peakRatio: 1,
+      pyramidDone: false,
+      exitSent: false,
+      signalAt: -1,
     };
-    curves.set(mint, curve);
+    ledgers.set(mint, row);
   }
-  return curve;
+  return row;
 }
 
-function pruneTicks(curve: Curve, slot: number): void {
-  const cutoff = slot - BURST_SLOTS;
-  let drop = 0;
-  while (drop < curve.ticks.length && curve.ticks[drop].slot < cutoff) drop++;
-  if (drop > 0) curve.ticks.splice(0, drop);
+function noteReserves(row: CoinLedger, ev: JsonRow): void {
+  const px = curvePx(ev.virtual_quote_reserves, ev.virtual_token_reserves);
+  if (px > 0) {
+    if (row.openingPx <= 0) row.openingPx = px;
+    row.lastPx = px;
+  }
+  row.realSol = Number(asBig(ev.real_quote_reserves)) / LAMPORTS;
 }
 
-interface BurstStats {
+function absorbEvent(ev: JsonRow, touched: Set<string>): void {
+  const mint = String(ev.mint ?? '');
+  if (!mint) return;
+  const slot = Number(ev.slot ?? 0);
+  const row = ledgerFor(mint, slot);
+  if (ev.event === 'CreateEvent') {
+    row.maker = String(ev.creator ?? ev.user ?? '');
+    row.bornSlot = slot;
+    noteReserves(row, ev);
+    if (row.lastPx > 0) row.openingPx = row.lastPx;
+    return;
+  }
+  if (ev.event === 'CompleteEvent') {
+    row.complete = true;
+    return;
+  }
+  if (ev.event !== 'TradeEvent') return;
+  if (!row.maker) row.maker = String(ev.creator ?? '');
+  noteReserves(row, ev);
+  const solMoved = Number(asBig(ev.quote_amount ?? ev.sol_amount)) / LAMPORTS;
+  const isBuy = ev.is_buy === true;
+  row.tape.push({
+    at: slot,
+    who: String(ev.user ?? ''),
+    boughtSol: isBuy ? solMoved : 0,
+    soldSol: isBuy ? 0 : solMoved,
+    pxAfter: row.lastPx,
+  });
+  if (!isBuy && row.maker && String(ev.user ?? '') === row.maker) {
+    row.makerSoldAt = slot;
+  }
+  touched.add(mint);
+}
+
+function absorbMark(mark: JsonRow): void {
+  const mint = String(mark.mint ?? '');
+  if (!mint) return;
+  const row = ledgerFor(mint, Number(mark.slot ?? 0));
+  noteReserves(row, mark);
+}
+
+function absorbAccount(account: JsonRow): void {
+  cashLamports = asBig(account?.cash_lamports);
+  heldBags.clear();
+  const positions = Array.isArray(account?.positions) ? account.positions : [];
+  for (const pos of positions) {
+    const tokens = asBig(pos.token_amount);
+    if (tokens > 0n) {
+      heldBags.set(String(pos.mint), {
+        tokens,
+        costLamports: asBig(pos.cost_lamports),
+      });
+    }
+  }
+}
+
+function absorbFills(fills: JsonRow[], slot: number): void {
+  for (const fill of fills) {
+    inFlight.delete(String(fill.client_id ?? ''));
+    const row = ledgers.get(String(fill.mint ?? ''));
+    if (!row) continue;
+    if (fill.status !== 'filled') {
+      if (fill.side === 'sell') row.exitSent = false;
+      if (fill.side === 'buy' && heldBags.has(row.mint)) {
+        row.pyramidDone = false;
+      }
+      if (fill.side === 'buy' && !heldBags.has(row.mint)) {
+        row.attempted = false;
+        row.enteredAt = -1;
+        row.pyramidDone = false;
+      }
+      continue;
+    }
+    if (fill.side === 'buy' && row.enteredAt < 0) {
+      row.enteredAt = slot;
+      row.peakRatio = 1;
+    }
+    if (fill.side === 'sell') row.exitSent = true;
+  }
+}
+
+interface BurstReading {
   buyers: number;
-  inflow: number;
+  inflowSol: number;
+  sellShare: number;
+  rise: number;
+  extension: number;
+  topBuyerShare: number;
+  quietSlots: number;
+}
+
+function readBurst(row: CoinLedger, slot: number): BurstReading {
+  const windowStart = slot - BURST_SPAN;
+  const buyerSet = new Set<string>();
+  const perBuyer = new Map<string, number>();
+  let inflow = 0;
+  let outflow = 0;
+  let lastSellAt = -1_000_000;
+  const anchorPx = row.openingPx;
+  for (const print of row.tape) {
+    if (print.at <= windowStart) continue;
+    if (print.boughtSol > 0) {
+      inflow += print.boughtSol;
+      if (print.who) {
+        buyerSet.add(print.who);
+        perBuyer.set(print.who, (perBuyer.get(print.who) ?? 0) + print.boughtSol);
+      }
+    }
+    if (print.soldSol > 0) {
+      outflow += print.soldSol;
+      lastSellAt = print.at;
+    }
+  }
+  let topBuyer = 0;
+  for (const amount of perBuyer.values()) {
+    if (amount > topBuyer) topBuyer = amount;
+  }
+  return {
+    buyers: buyerSet.size,
+    inflowSol: inflow,
+    sellShare: inflow > 0 ? outflow / inflow : 1,
+    rise: anchorPx > 0 && row.lastPx > 0 ? row.lastPx / anchorPx - 1 : 0,
+    extension: row.openingPx > 0 && row.lastPx > 0 ? row.lastPx / row.openingPx : 99,
+    topBuyerShare: inflow > 0 ? topBuyer / inflow : 1,
+    quietSlots: slot - lastSellAt,
+  };
+}
+
+function pruneTape(row: CoinLedger, slot: number): void {
+  const keepFrom = slot - BURST_SPAN - 5;
+  let drop = 0;
+  while (drop < row.tape.length && row.tape[drop].at <= keepFrom) drop++;
+  if (drop > 1) row.tape.splice(0, drop - 1);
+}
+
+function nextClientId(tag: string): string {
+  orderSerial += 1;
+  return `${tag}${orderSerial}`;
+}
+
+function buyOrder(mint: string, solAmount: number): WireOrder {
+  const lamports = BigInt(Math.max(1, Math.floor(solAmount * LAMPORTS)));
+  return {
+    side: 'buy',
+    client_id: nextClientId('b'),
+    mint,
+    quote_lamports: lamports.toString(),
+    max_slippage_bps: BUY_SLIP_BPS,
+  };
+}
+
+function sellOrder(mint: string, tokens: bigint): WireOrder {
+  return {
+    side: 'sell',
+    client_id: nextClientId('s'),
+    mint,
+    token_amount: tokens.toString(),
+    max_slippage_bps: SELL_SLIP_BPS,
+  };
+}
+
+function pendingFor(mint: string, side: string): boolean {
+  for (const order of inFlight.values()) {
+    if (order.mint === mint && order.side === side) return true;
+  }
+  return false;
+}
+
+function committedCount(): number {
+  const mints = new Set<string>(heldBags.keys());
+  for (const order of inFlight.values()) {
+    if (order.side === 'buy') mints.add(order.mint);
+  }
+  return mints.size;
+}
+
+function freeCashSol(): number {
+  let free = Number(cashLamports) / LAMPORTS;
+  for (const order of inFlight.values()) {
+    if (order.side === 'buy') free -= Number(order.quote_lamports ?? '0') / LAMPORTS;
+  }
+  return free;
+}
+
+function bagRatio(row: CoinLedger, bag: HeldBag): number {
+  const costSol = Number(bag.costLamports) / LAMPORTS;
+  if (!(costSol > 0) || !(row.lastPx > 0)) return 1;
+  const markSol = (Number(bag.tokens) * row.lastPx) / LAMPORTS;
+  return markSol / costSol;
+}
+
+function collectExits(slot: number, orders: WireOrder[]): void {
+  for (const [mint, bag] of heldBags) {
+    const row = ledgers.get(mint);
+    if (!row || row.exitSent || pendingFor(mint, 'sell')) continue;
+    if (row.enteredAt < 0) row.enteredAt = slot;
+    const ratio = bagRatio(row, bag);
+    if (ratio > row.peakRatio) row.peakRatio = ratio;
+    const heldSlots = slot - row.enteredAt;
+    const gain = ratio - 1;
+    const trailHit =
+      row.peakRatio - 1 >= TRAIL_ARM && row.peakRatio - ratio >= TRAIL_GIVEBACK;
+    const timeHit = heldSlots >= TIME_STOP_SLOTS;
+    const hardHit = heldSlots >= HARD_HOLD_CEIL_SLOTS;
+    if (gain >= TAKE_PROFIT || gain <= HARD_STOP || trailHit || timeHit || hardHit) {
+      orders.push(sellOrder(mint, bag.tokens));
+      row.exitSent = true;
+    }
+  }
+}
+
+function collectPyramids(slot: number, orders: WireOrder[]): void {
+  for (const [mint, bag] of heldBags) {
+    const row = ledgers.get(mint);
+    if (!row || row.pyramidDone || row.exitSent || row.complete) continue;
+    if (pendingFor(mint, 'buy') || pendingFor(mint, 'sell')) continue;
+    const costSol = Number(bag.costLamports) / LAMPORTS;
+    if (costSol >= PYRAMID_COST_CEIL_SOL) continue;
+    const ratio = bagRatio(row, bag);
+    if (ratio - 1 < 0.12) continue;
+    if (slot - row.makerSoldAt < MAKER_COOL_SLOTS) continue;
+    const room = PYRAMID_COST_CEIL_SOL - costSol;
+    const reserveCap = row.realSol * RESERVE_SHARE_CAP * 0.98;
+    const addSol = Math.min(room, reserveCap, freeCashSol() - 0.01);
+    if (addSol < 0.015) continue;
+    orders.push(buyOrder(mint, addSol));
+    row.pyramidDone = true;
+  }
+}
+
+interface GateLevels {
+  buyers: number;
+  inflowSol: number;
   sellShare: number;
   rise: number;
 }
 
-function burstStats(curve: Curve): BurstStats {
-  const buyers = new Set<string>();
-  let inflow = 0;
-  let outflow = 0;
-  for (const tick of curve.ticks) {
-    if (tick.isBuy) {
-      inflow += tick.sol;
-      buyers.add(tick.user);
-    } else {
-      outflow += tick.sol;
-    }
-  }
-  const total = inflow + outflow;
-  const first = curve.ticks.length > 0 ? curve.ticks[0].price : curve.price;
-  return {
-    buyers: buyers.size,
-    inflow,
-    sellShare: total > 0 ? outflow / total : 1,
-    rise: first > 0 ? curve.price / first - 1 : 0,
-  };
-}
-
-// Early on, stay picky. Late in the six hours, if closed trips are
-// short of the guardrail, loosen the gate a step at a time.
-function activeGate(slot: number): { buyers: number; inflow: number; sellShare: number } {
-  const elapsed = firstSeenSlot >= 0 ? slot - firstSeenSlot : 0;
-  const fraction = elapsed / EXPECTED_WINDOW_SLOTS;
-  const progress = closedTrips + positions.size;
-  if (fraction > 0.82 && progress < 26) {
-    return { buyers: 4, inflow: 1.0, sellShare: 0.45 };
-  }
-  if (fraction > 0.62 && progress < 22) {
-    return { buyers: 6, inflow: 1.5, sellShare: 0.4 };
+function gateLevels(slot: number): GateLevels {
+  const elapsed = firstSlotSeen >= 0 ? slot - firstSlotSeen : 0;
+  if (elapsed >= LATE_AFTER_SLOTS) {
+    return { buyers: 6, inflowSol: 1.6, sellShare: 0.35, rise: 0.05 };
   }
   return {
-    buyers: MIN_DISTINCT_BUYERS,
-    inflow: MIN_BUY_INFLOW_SOL,
+    buyers: NEED_BUYERS,
+    inflowSol: NEED_INFLOW_SOL,
     sellShare: MAX_SELL_SHARE,
+    rise: NEED_RISE,
   };
 }
 
-function queueBuy(mint: string, stakeSol: number, orders: unknown[]): void {
-  const id = `b${++orderSeq}`;
-  pendingBuys.set(id, mint);
-  orders.push({
-    side: 'buy',
-    client_id: id,
-    mint,
-    quote_lamports: String(Math.floor(stakeSol * LAMPORTS)),
-    max_slippage_bps: BUY_SLIPPAGE_BPS,
+function passesIgnition(row: CoinLedger, slot: number): BurstReading | null {
+  if (row.complete || row.attempted || heldBags.has(row.mint)) return null;
+  if (pendingFor(row.mint, 'buy')) return null;
+  if (row.realSol < RESERVE_FLOOR_SOL || row.realSol > RESERVE_CEIL_SOL) return null;
+  if (slot - row.makerSoldAt < MAKER_COOL_SLOTS) return null;
+  const burst = readBurst(row, slot);
+  const gate = gateLevels(slot);
+  if (burst.buyers < gate.buyers) return null;
+  if (burst.inflowSol < gate.inflowSol) return null;
+  if (burst.sellShare > gate.sellShare) return null;
+  if (burst.rise < gate.rise) return null;
+  if (burst.extension > MAX_EXTENSION) return null;
+  if (burst.topBuyerShare > 0.35) return null;
+  if (burst.quietSlots < 3) return null;
+  if (row.signalAt < 0) {
+    row.signalAt = slot;
+    return null;
+  }
+  if (slot - row.signalAt < 20) return null;
+  return burst;
+}
+
+function collectEntries(
+  slot: number,
+  touched: Set<string>,
+  orders: WireOrder[],
+): void {
+  const candidates: { row: CoinLedger; burst: BurstReading }[] = [];
+  for (const mint of touched) {
+    const row = ledgers.get(mint);
+    if (!row) continue;
+    const burst = passesIgnition(row, slot);
+    pruneTape(row, slot);
+    if (burst) candidates.push({ row, burst });
+  }
+  candidates.sort((a, b) => {
+    if (b.burst.inflowSol !== a.burst.inflowSol) {
+      return b.burst.inflowSol - a.burst.inflowSol;
+    }
+    return a.row.mint < b.row.mint ? -1 : 1;
   });
-}
-
-function maybeEnter(curve: Curve, slot: number, orders: unknown[]): void {
-  if (!Number.isFinite(curve.price) || curve.price <= 0 || cashSol <= 0) return;
-  if (curve.complete || attempted.has(curve.mint) || positions.has(curve.mint)) return;
-  if (positions.size + pendingBuys.size >= MAX_LIVE) return;
-  if (curve.realSol < MIN_REAL_SOL || curve.realSol > MAX_REAL_SOL) return;
-  if (curve.firstPrice > 0 && curve.price / curve.firstPrice > MAX_EXTENSION) return;
-  if (curve.creatorSoldSlot >= 0 && slot - curve.creatorSoldSlot <= BURST_SLOTS) return;
-  pruneTicks(curve, slot);
-  if (curve.ticks.length < 8) return;
-  const stats = burstStats(curve);
-  const gate = activeGate(slot);
-  if (stats.buyers < gate.buyers || stats.inflow < gate.inflow) return;
-  if (stats.sellShare > gate.sellShare || stats.rise < MIN_WINDOW_RISE) return;
-
-  // One reply may buy at most 1% of a mint's real reserve; stay under it.
-  const reserveCap = curve.realSol * 0.01 * 0.98;
-  const stake = Math.min(TARGET_STAKE_SOL, reserveCap, cashSol * 0.3);
-  if (stake < MIN_STAKE_SOL) return;
-
-  attempted.add(curve.mint);
-  queueBuy(curve.mint, stake, orders);
-}
-
-function maybeManage(mint: string, slot: number, orders: unknown[]): void {
-  const position = positions.get(mint);
-  const curve = curves.get(mint);
-  if (!position || position.tokens <= 0n || position.costSol <= 0) return;
-  if (!curve || curve.complete || !Number.isFinite(curve.price) || curve.price <= 0) return;
-  for (const pending of pendingSells.values()) if (pending === mint) return;
-
-  const valueSol = Number(position.tokens) * curve.price;
-  const ratio = position.costSol > 0 ? valueSol / position.costSol - 1 : 0;
-  if (ratio > position.peakRatio) position.peakRatio = ratio;
-
-  // Top up a working position toward the cost cap, at most once per gap.
-  if (
-    ratio >= ADD_MIN_RATIO &&
-    position.costSol < ADD_TOTAL_CAP_SOL &&
-    slot - position.lastAddSlot >= ADD_GAP_SLOTS &&
-    ![...pendingBuys.values()].includes(mint)
-  ) {
-    const stake = Math.min(
-      curve.realSol * 0.0098,
-      ADD_TOTAL_CAP_SOL - position.costSol,
-      cashSol * 0.3,
-    );
-    if (stake >= MIN_STAKE_SOL) {
-      queueBuy(mint, stake, orders);
-      position.lastAddSlot = slot;
-    }
-  }
-
-  const heldSlots = slot - position.enteredSlot;
-  const trailingExit =
-    position.peakRatio >= TRAIL_ARM && ratio <= position.peakRatio - TRAIL_GIVEBACK;
-  const shouldSell =
-    ratio >= TAKE_PROFIT ||
-    ratio <= STOP_LOSS ||
-    trailingExit ||
-    (heldSlots >= TIME_STOP_SLOTS && ratio < 0.1) ||
-    heldSlots >= TIME_STOP_SLOTS * HARD_TIME_MULTIPLE;
-  if (!shouldSell) return;
-
-  const id = `s${++orderSeq}`;
-  pendingSells.set(id, mint);
-  orders.push({
-    side: 'sell',
-    client_id: id,
-    mint,
-    token_amount: position.tokens.toString(),
-    max_slippage_bps: SELL_SLIPPAGE_BPS,
-  });
-}
-
-function handleBatch(batch: any): unknown[] {
-  const slot: number = batch.slot;
-  if (firstSeenSlot < 0) firstSeenSlot = slot;
-  const orders: unknown[] = [];
-
-  // Our own fills first: buys open or top up a position, sells close it.
-  for (const fill of batch.fills ?? []) {
-    if (pendingBuys.delete(fill.client_id) && fill.status === 'filled') {
-      const existing = positions.get(fill.mint);
-      if (existing) {
-        existing.tokens += BigInt(fill.token_amount);
-        existing.costSol += Number(BigInt(fill.quote_lamports)) / LAMPORTS;
-        existing.lastAddSlot = slot;
-      } else {
-        positions.set(fill.mint, {
-          tokens: BigInt(fill.token_amount),
-          costSol: Number(BigInt(fill.quote_lamports)) / LAMPORTS,
-          enteredSlot: slot,
-          peakRatio: 0,
-          lastAddSlot: slot,
-        });
-      }
-    }
-    if (pendingSells.delete(fill.client_id) && fill.status === 'filled') {
-      if (positions.delete(fill.mint)) closedTrips++;
-    }
-    if (typeof fill.client_id === 'string' && fill.client_id.startsWith('_')) {
-      if (positions.delete(fill.mint)) closedTrips++;
-    }
-  }
-
-  // The account snapshot is the source of truth for cash and holdings.
-  if (batch.account) {
-    cashSol = Number(BigInt(batch.account.cash_lamports)) / LAMPORTS;
-    const seen = new Set<string>();
-    for (const held of batch.account.positions ?? []) {
-      seen.add(held.mint);
-      const tokens = BigInt(held.token_amount);
-      const existing = positions.get(held.mint);
-      if (existing) {
-        existing.tokens = tokens;
-        existing.costSol = Number(BigInt(held.cost_lamports)) / LAMPORTS;
-      } else if (tokens > 0n) {
-        positions.set(held.mint, {
-          tokens,
-          costSol: Number(BigInt(held.cost_lamports)) / LAMPORTS,
-          enteredSlot: slot,
-          peakRatio: 0,
-          lastAddSlot: slot,
-        });
-      }
-    }
-    for (const mint of [...positions.keys()]) {
-      if (!seen.has(mint) && ![...pendingSells.values()].includes(mint)) {
-        positions.delete(mint);
-      }
-    }
-  }
-
-  for (const mark of batch.marks ?? []) {
-    const curve = curveFor(mark.mint);
-    curve.price = spotPrice(mark.virtual_quote_reserves, mark.virtual_token_reserves);
-    curve.realSol = Number(BigInt(mark.real_quote_reserves)) / LAMPORTS;
-    if (curve.firstPrice === 0) curve.firstPrice = curve.price;
-  }
-
-  const touched: Curve[] = [];
-  for (const event of batch.events ?? []) {
-    if (event.event === 'CreateEvent') {
-      const curve = curveFor(event.mint);
-      curve.creator = event.creator ?? '';
-      curve.price = spotPrice(event.virtual_quote_reserves, event.virtual_token_reserves);
-      curve.firstPrice = curve.price;
-      curve.realSol = 0;
-    } else if (event.event === 'TradeEvent') {
-      const curve = curveFor(event.mint);
-      if (!curve.creator) curve.creator = event.creator ?? '';
-      curve.price = spotPrice(event.virtual_quote_reserves, event.virtual_token_reserves);
-      curve.realSol = Number(BigInt(event.real_quote_reserves)) / LAMPORTS;
-      if (curve.firstPrice === 0) curve.firstPrice = curve.price;
-
-      const sol = Number(BigInt(event.quote_amount ?? event.sol_amount)) / LAMPORTS;
-      curve.ticks.push({
-        slot: event.slot ?? slot,
-        isBuy: !!event.is_buy,
-        sol,
-        user: event.user ?? '',
-        price: curve.price,
-      });
-      if (curve.ticks.length > 400) curve.ticks.splice(0, curve.ticks.length - 400);
-      if (!event.is_buy && curve.creator && event.user === curve.creator) {
-        curve.creatorSoldSlot = event.slot ?? slot;
-      }
-      touched.push(curve);
-    } else if (event.event === 'CompleteEvent') {
-      curveFor(event.mint).complete = true;
-    }
-  }
-
-  // Exits before entries, newest touched curves first.
-  for (const mint of [...positions.keys()]) maybeManage(mint, slot, orders);
-  for (let i = touched.length - 1; i >= 0; i--) {
-    if (orders.length >= 12) break;
-    maybeEnter(touched[i], slot, orders);
-  }
-  return orders.slice(0, 16);
-}
-
-const lines = createInterface({ input: process.stdin });
-for await (const line of lines) {
-  if (!line.trim()) continue;
-  const message = JSON.parse(line);
-  if (message.type === 'batch') {
-    process.stdout.write(
-      JSON.stringify({ type: 'reply', seq: message.seq, orders: handleBatch(message) }) + '\n',
-    );
+  let slotsUsed = committedCount();
+  for (const { row } of candidates) {
+    if (slotsUsed >= Math.min(maxOpenPositions, SLOT_LIMIT_POSITIONS)) break;
+    if (orders.length >= maxOrdersPerBatch) break;
+    const reserveCap = row.realSol * RESERVE_SHARE_CAP * 0.98;
+    const stakeSol = Math.min(STAKE_SOL, reserveCap, freeCashSol() - 0.01);
+    if (stakeSol < 0.02) continue;
+    orders.push(buyOrder(row.mint, stakeSol));
+    slotsUsed += 1;
+    row.attempted = true;
+    row.enteredAt = slot;
+    row.peakRatio = 1;
   }
 }
+
+function handleHello(msg: JsonRow): void {
+  const caps = (msg.caps ?? {}) as JsonRow;
+  if (Number(caps.max_orders_per_batch) > 0) {
+    maxOrdersPerBatch = Number(caps.max_orders_per_batch);
+  }
+  if (Number(caps.max_open_positions) > 0) {
+    maxOpenPositions = Number(caps.max_open_positions);
+  }
+  cashLamports = asBig(msg.capital?.lamports);
+}
+
+function handleBatch(msg: JsonRow): WireOrder[] {
+  const slot = Number(msg.slot ?? 0);
+  if (firstSlotSeen < 0) firstSlotSeen = slot;
+  const fills = Array.isArray(msg.fills) ? msg.fills : [];
+  absorbFills(fills, slot);
+  absorbAccount((msg.account ?? {}) as JsonRow);
+  const marks = Array.isArray(msg.marks) ? msg.marks : [];
+  for (const mark of marks) absorbMark(mark);
+  const touched = new Set<string>();
+  const events = Array.isArray(msg.events) ? msg.events : [];
+  for (const ev of events) absorbEvent(ev, touched);
+  const orders: WireOrder[] = [];
+  collectExits(slot, orders);
+  if (orders.length < maxOrdersPerBatch) collectPyramids(slot, orders);
+  if (orders.length < maxOrdersPerBatch) collectEntries(slot, touched, orders);
+  const trimmed = orders.slice(0, maxOrdersPerBatch);
+  for (const order of trimmed) inFlight.set(order.client_id, order);
+  return trimmed;
+}
+
+let carry = '';
+
+function handleLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  let msg: JsonRow;
+  try {
+    msg = JSON.parse(trimmed) as JsonRow;
+  } catch {
+    return true;
+  }
+  if (msg.type === 'hello') {
+    handleHello(msg);
+    return true;
+  }
+  if (msg.type === 'batch') {
+    const orders = handleBatch(msg);
+    const reply = { type: 'reply', seq: msg.seq, orders };
+    process.stdout.write(`${JSON.stringify(reply)}\n`);
+    return true;
+  }
+  if (msg.type === 'done') return false;
+  return true;
+}
+
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk: string) => {
+  carry += chunk;
+  let cut = carry.indexOf('\n');
+  while (cut >= 0) {
+    const line = carry.slice(0, cut);
+    carry = carry.slice(cut + 1);
+    if (!handleLine(line)) {
+      process.stdin.pause();
+      return;
+    }
+    cut = carry.indexOf('\n');
+  }
+});
+process.stdin.on('end', () => {
+  if (carry.trim()) handleLine(carry);
+});
