@@ -1,14 +1,27 @@
-# Pump.fun 6H Paper Sprint bot (Dec 21)
-
-Deterministic paper-trading bot for the make.fun competition
-[Pump.fun 6H Paper Sprint (Dec 21): Free Entry, Top 10 Paid](https://make.fun/c/u-bryanphan-pump-fun-6h-paper-sprint-dec-21-e01d521a).
-
-It waits for a short ignition burst where many different wallets buy a
-fresh bonding curve while sellers stay a minority, buys a modest slice,
-adds a little only into strength, and exits mechanically (take profit,
-trailing give-back, stop loss, time stop). One shot per coin, at most
-five live positions.
+# Ember-chaser — pump.fun paper sprint, Dec 21
 
 ![make.fun](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-21-e01d521a.svg)
 ![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-21-e01d521a/brianwang1226/pumpfun-sprint-dec21/rank.svg)
 ![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-21-e01d521a/brianwang1226/pumpfun-sprint-dec21/reward.svg)
+
+Competition: https://make.fun/c/u-bryanphan-pump-fun-6h-paper-sprint-dec-21-e01d521a
+
+## What it does
+
+The bot watches each coin's recent trade tape. When a 90-slot window
+shows at least eight distinct buyers, at least 2.2 SOL of buy inflow,
+a sell share no higher than thirty percent, and a curve price up at
+least eight percent without stretching past 1.9 times its opening
+price, it takes a small paper position. Real reserve must sit between
+3 and 65 SOL, and a creator sale puts the coin in cooldown.
+
+## How it leaves
+
+One shot per coin, at most five open positions. A winning bag may be
+pyramided once toward a 0.3 SOL cost ceiling. Exits are mechanical:
+take profit at +18 percent, a trailing stop armed at +8 percent with
+five points of give-back, a hard stop at -8 percent, and a time stop
+after 360 slots. Late in the window the entry gate loosens a little
+so idle paper cash still gets chances to work.
+
+Self-contained `main.ts`, stdin/stdout only, no network, deterministic.
